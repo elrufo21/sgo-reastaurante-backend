@@ -1,0 +1,5 @@
+<Project>
+  <PropertyGroup Condition="'$(DesignTimeBuild)' != 'true'">
+    <EnableProjectDataOnBuild>false</EnableProjectDataOnBuild>
+  </PropertyGroup>
+</Project>
