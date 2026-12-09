@@ -165,6 +165,7 @@ public class MesaController : ControllerBase
     [ProducesResponseType(typeof(MesaActualizarEstadoPedidoResponse), (int)HttpStatusCode.OK)]
     [ProducesResponseType((int)HttpStatusCode.BadRequest)]
     [ProducesResponseType((int)HttpStatusCode.NotFound)]
+    [ProducesResponseType((int)HttpStatusCode.Conflict)]
     public async Task<ActionResult<MesaActualizarEstadoPedidoResponse>> ActualizarEstadoPedido(
         long idOrden,
         [FromBody] MesaActualizarEstadoPedidoRequest request,
@@ -200,6 +201,11 @@ public class MesaController : ControllerBase
             return NotFound(response);
         }
 
+        if (!response.Ok && response.Resultado == "orden_cerrada")
+        {
+            return Conflict(new { message = "El pedido ya está cerrado." });
+        }
+
         return Ok(response);
     }
 
@@ -230,8 +236,15 @@ public class MesaController : ControllerBase
             request.Mesas = new List<int>();
         }
 
-        var response = await _mesaRepository.GuardarPedidoAsync(request, cancellationToken);
-        return Ok(response);
+        try
+        {
+            var response = await _mesaRepository.GuardarPedidoAsync(request, cancellationToken);
+            return Ok(response);
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
     }
 
     [AllowAnonymous]

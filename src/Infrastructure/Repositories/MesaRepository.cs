@@ -90,7 +90,7 @@ public class MesaRepository : IMesa
     {
         const string sqlSelect = """
             SELECT TOP 1 Estado
-            FROM Tbl_Orden_Pedido
+            FROM Tbl_Orden_Pedido WITH (UPDLOCK)
             WHERE IdOrden = @IdOrden;
             """;
 
@@ -103,8 +103,9 @@ public class MesaRepository : IMesa
         await using var con = new SqlConnection(_connectionString);
         await con.OpenAsync(cancellationToken);
 
+        await using var transaction = (SqlTransaction)await con.BeginTransactionAsync(cancellationToken);
         string? estadoAnterior;
-        await using (var selectCmd = new SqlCommand(sqlSelect, con))
+        await using (var selectCmd = new SqlCommand(sqlSelect, con, transaction))
         {
             selectCmd.Parameters.AddWithValue("@IdOrden", request.IdOrden);
             var raw = await selectCmd.ExecuteScalarAsync(cancellationToken);
@@ -124,11 +125,46 @@ public class MesaRepository : IMesa
             };
         }
 
-        await using var updateCmd = new SqlCommand(sqlUpdate, con);
+        if (estadoAnterior == "ANULADO" || (estadoAnterior == "CANCELADO" && request.Estado == "ANULADO"))
+        {
+            return new MesaActualizarEstadoPedidoResponse
+            {
+                Ok = estadoAnterior == request.Estado,
+                IdOrden = request.IdOrden,
+                EstadoAnterior = estadoAnterior,
+                EstadoActual = estadoAnterior,
+                Resultado = "orden_cerrada"
+            };
+        }
+
+        await using var updateCmd = new SqlCommand(sqlUpdate, con, transaction);
         updateCmd.Parameters.AddWithValue("@Estado", request.Estado);
         updateCmd.Parameters.AddWithValue("@IdOrden", request.IdOrden);
 
         var affected = await updateCmd.ExecuteNonQueryAsync(cancellationToken);
+        if (affected > 0 && request.Estado == "ANULADO")
+        {
+            const string sqlLiberar = """
+                UPDATE m
+                SET estado = 'LIBRE'
+                FROM dbo.tbl_mesa m
+                INNER JOIN dbo.Combinacion_Mesas enlace ON enlace.id_mesa = m.id_mesa
+                WHERE enlace.IdOrden = @IdOrden
+                  AND m.estado = 'OCUPADA'
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM dbo.Combinacion_Mesas otro
+                      INNER JOIN dbo.Tbl_Orden_Pedido pedido ON pedido.IdOrden = otro.IdOrden
+                      WHERE otro.id_mesa = m.id_mesa
+                        AND pedido.Estado NOT IN ('ANULADO', 'CANCELADO')
+                  );
+                """;
+            await using var liberarCmd = new SqlCommand(sqlLiberar, con, transaction);
+            liberarCmd.Parameters.AddWithValue("@IdOrden", request.IdOrden);
+            await liberarCmd.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await transaction.CommitAsync(cancellationToken);
         return new MesaActualizarEstadoPedidoResponse
         {
             Ok = affected > 0,
@@ -226,6 +262,26 @@ public class MesaRepository : IMesa
 
     public async Task<MesaGuardarPedidoResponse> GuardarPedidoAsync(MesaGuardarPedidoRequest request, CancellationToken cancellationToken = default)
     {
+        await using (var connection = new SqlConnection(_connectionString))
+        {
+            await connection.OpenAsync(cancellationToken);
+            await using var command = new SqlCommand("SELECT ProductoNombre, ProductoCosto FROM dbo.Producto WHERE IdProducto = @id", connection);
+            command.Parameters.Add("@id", SqlDbType.Decimal).Precision = 20;
+            foreach (var item in request.Detalles)
+            {
+                command.Parameters["@id"].Value = item.IdProducto;
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                if (!await reader.ReadAsync(cancellationToken) || reader.IsDBNull(1))
+                    throw new ArgumentException($"No se pudo verificar el costo del producto {item.IdProducto}.");
+                var name = reader.GetValue(0).ToString();
+                var cost = Convert.ToDecimal(reader.GetValue(1), CultureInfo.InvariantCulture);
+                if (decimal.Round(item.PrecioUnitario, 2) != item.PrecioUnitario)
+                    throw new ArgumentException($"El precio de {name} admite hasta dos decimales.");
+                if (item.PrecioUnitario <= 0 || item.PrecioUnitario < cost)
+                    throw new ArgumentException($"El precio de {name} debe ser mayor que cero y no menor que su costo ({cost:0.00}).");
+            }
+        }
+
         var serie = string.IsNullOrWhiteSpace(request.Serie) ? "0001" : request.Serie.Trim();
         var estadoMesa = ResolveEstadoMesa(request);
         var nroMesas = BuildNroMesas(request);
